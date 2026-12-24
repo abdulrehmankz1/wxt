@@ -21,6 +21,15 @@ function createStorage(): WxtStorage {
     managed: createDriver('managed'),
   };
 
+  /**
+   * Returns the version an item needs to save with its next value, or
+   * `undefined` if the version is already saved.
+   */
+  const takeUnsavedVersionFns = new WeakMap<
+    WxtStorageItem<any, any>,
+    () => Promise<number | undefined>
+  >();
+
   const getDriver = (area: StorageArea) => {
     const driver = drivers[area];
     if (driver == null) {
@@ -272,12 +281,25 @@ function createStorage(): WxtStorage {
         });
       });
 
-      await Promise.all(
-        Object.entries(areaToKeyValueMap).map(async ([driverArea, values]) => {
-          const driver = getDriver(driverArea as StorageArea);
-          await driver.setItems(values);
-        }),
+      const versions = await Promise.all(
+        items.map((item) =>
+          'key' in item ? undefined : takeUnsavedVersionFns.get(item.item)?.(),
+        ),
       );
+
+      await Promise.all([
+        ...Object.entries(areaToKeyValueMap).map(
+          async ([driverArea, values]) => {
+            const driver = getDriver(driverArea as StorageArea);
+            await driver.setItems(values);
+          },
+        ),
+        ...items.map(async (item, i) => {
+          if ('key' in item || versions[i] == null) return;
+          const { driver, driverKey } = resolveKey(item.item.key);
+          await setMeta(driver, driverKey, { v: versions[i] });
+        }),
+      ]);
     },
 
     setMeta: async (key, properties) => {
@@ -437,7 +459,7 @@ function createStorage(): WxtStorage {
           driverMetaKey,
         ]);
 
-        // Used in setValue to also set the version when needed
+        // Used in setValue and setItems to also set the version when needed
         needsVersionSet = value == null && meta?.v == null && !!targetVersion;
 
         if (value == null) return;
@@ -504,6 +526,14 @@ function createStorage(): WxtStorage {
               );
             });
 
+      const takeUnsavedVersion = async () => {
+        await migrationsDone;
+
+        if (!needsVersionSet) return;
+        needsVersionSet = false;
+        return targetVersion;
+      };
+
       const initLock = withLock();
 
       const getFallback = () => opts?.fallback ?? opts?.defaultValue ?? null;
@@ -525,7 +555,7 @@ function createStorage(): WxtStorage {
       // Initialize the value once migrations have finished
       migrationsDone.then(getOrInitValue);
 
-      return {
+      const item: WxtStorageItem<any, any> = {
         key,
 
         get defaultValue() {
@@ -552,16 +582,15 @@ function createStorage(): WxtStorage {
         },
 
         setValue: async (value) => {
-          await migrationsDone;
+          const version = await takeUnsavedVersion();
 
-          if (needsVersionSet) {
-            needsVersionSet = false;
+          if (version != null) {
             await Promise.all([
               // Note: These calls cannot be done in a single `setItems` call;
               // metadata needs to be merged together with existing data and
               // setItems overwrites the whole value without merging.
               setItem(driver, driverKey, value),
-              setMeta(driver, driverKey, { v: targetVersion }),
+              setMeta(driver, driverKey, { v: version }),
             ]);
           } else {
             await setItem(driver, driverKey, value);
@@ -595,6 +624,9 @@ function createStorage(): WxtStorage {
 
         migrate,
       };
+      takeUnsavedVersionFns.set(item, takeUnsavedVersion);
+
+      return item;
     },
   };
 }

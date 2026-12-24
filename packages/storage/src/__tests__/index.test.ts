@@ -1649,6 +1649,23 @@ describe('Storage Utils', () => {
         expect(sessionSetSpy).toHaveBeenCalledTimes(1);
         expect(sessionSetSpy).toHaveBeenCalledWith({ item2: value2 });
       });
+
+      it('should set the version metadata when setting the value for the first time', async () => {
+        const migrateToV2 = vi.fn((count: number) => count * 10);
+        const defineTestItem = () =>
+          storage.defineItem<number>('local:count', {
+            version: 2,
+            migrations: { 2: migrateToV2 },
+          });
+
+        const item = defineTestItem();
+        await storage.setItems([{ item, value: 5 }]);
+        expect(await item.getMeta()).toEqual({ v: 2 });
+
+        // Define the item again, like when the extension restarts
+        expect(await defineTestItem().getValue()).toBe(5);
+        expect(migrateToV2).not.toHaveBeenCalled();
+      });
     });
 
     describe('setMetas', () => {
